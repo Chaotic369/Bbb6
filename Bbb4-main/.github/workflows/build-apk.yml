@@ -1,7 +1,7 @@
 name: Build APK
 
 on:
-  push: 
+  push:
     branches: [main]
   workflow_dispatch:
 
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -32,27 +32,56 @@ jobs:
           gradle-version: "8.11.1"
           validate-wrappers: false
 
+      # Finds the Gradle project wherever it sits in the repo (root, vani/, Bbb4-main/vani/, ...).
+      # A folder counts only if it has app/src/main/AndroidManifest.xml AND a settings.gradle(.kts) beside app/.
       - name: Locate Android project root
         run: |
-          MANIFEST=$(find . -maxdepth 6 -path '*/app/src/main/AndroidManifest.xml' -not -path '*/.git/*' | head -n 1)
-          if [ -z "$MANIFEST" ]; then
-            echo "::error::app/src/main/AndroidManifest.xml not found"
-            find . -maxdepth 3 -not -path '*/.git/*' | sort
+          set -e
+          CANDS=$(find . -maxdepth 8 -path '*/app/src/main/AndroidManifest.xml' -not -path '*/.git/*' -not -path '*/build/*' \
+            | sed 's#/app/src/main/AndroidManifest.xml$##' | awk '{print length($0) " " $0}' | sort -n | cut -d' ' -f2-)
+          echo "Candidates:"; echo "$CANDS"
+          DIR=""
+          for c in $CANDS; do
+            if [ -f "$c/settings.gradle.kts" ] || [ -f "$c/settings.gradle" ]; then DIR="$c"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "::error::No folder has both app/src/main/AndroidManifest.xml and settings.gradle(.kts). Repo layout:"
+            find . -maxdepth 4 -not -path '*/.git/*' | sort
             exit 1
           fi
-          echo "ANDROID_DIR=${MANIFEST%/app/src/main/AndroidManifest.xml}" >> "$GITHUB_ENV"
+          echo "ANDROID_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "Using ANDROID_DIR=$DIR"
 
-      - name: Check protected files exist
+      # Fixes the "android.useAndroidX is not enabled" failure if gradle.properties was lost or incomplete.
+      - name: Ensure gradle.properties
+        working-directory: ${{ env.ANDROID_DIR }}
+        run: |
+          touch gradle.properties
+          sed -i 's/^android.useAndroidX=.*/android.useAndroidX=true/' gradle.properties
+          add() { grep -q "^${1%%=*}=" gradle.properties || echo "$1" >> gradle.properties; }
+          add "android.useAndroidX=true"
+          add "android.nonTransitiveRClass=true"
+          add "kotlin.code.style=official"
+          add "org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8"
+          echo "--- gradle.properties ---"; cat gradle.properties
+
+      - name: Check required files exist
+        working-directory: ${{ env.ANDROID_DIR }}
         run: |
           missing=0
           for f in \
+            gradle/libs.versions.toml \
+            app/build.gradle.kts \
             app/dev-signing.jks \
             app/src/main/res/xml/file_paths.xml \
+            app/src/main/java/com/vani/app/VaniApp.kt \
+            app/src/main/java/com/vani/app/assistant/IntentMatcher.kt \
+            app/src/main/java/com/vani/app/assistant/Understand.kt \
             app/src/main/java/com/vani/app/selfpatch/PatchEngine.kt \
             app/src/main/java/com/vani/app/selfpatch/GitHubUpdater.kt \
             app/src/main/java/com/vani/app/selfpatch/DevPatchActivity.kt \
             app/src/main/java/com/vani/app/ui/MainActivity.kt; do
-            if [ ! -f "$ANDROID_DIR/$f" ]; then echo "::error::missing $ANDROID_DIR/$f"; missing=1; fi
+            if [ ! -f "$f" ]; then echo "::error::missing $ANDROID_DIR/$f"; missing=1; fi
           done
           exit $missing
 
@@ -70,7 +99,7 @@ jobs:
         working-directory: ${{ env.ANDROID_DIR }}
         run: |
           echo "=== COMPILER ERRORS ==="
-          grep -nE "^e: |\[ksp\]|error:|Unresolved|cannot be provided|MissingBinding" build.log | head -80 || true
+          grep -nE "^e: |\[ksp\]|error:|Unresolved|cannot be provided|MissingBinding|What went wrong" -A3 build.log | head -120 || true
 
       - name: Publish release "latest"
         env:
